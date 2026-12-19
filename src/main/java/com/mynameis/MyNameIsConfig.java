@@ -8,6 +8,7 @@ import net.runelite.client.config.ConfigItem;
 public interface MyNameIsConfig extends Config
 {
 	String GROUP = "mynameis";
+	String REFRESH_KEY = "refresh";
 
 	@ConfigItem(
 		keyName = "displayName",
@@ -29,5 +30,20 @@ public interface MyNameIsConfig extends Config
 	default AccountIcon accountIcon()
 	{
 		return AccountIcon.ORIGINAL;
+	}
+
+	/**
+	 * Works as a button: every click, ticking or unticking, triggers a refresh.
+	 * The config panel does not redraw when a plugin changes a value, so the box cannot untick itself.
+	 */
+	@ConfigItem(
+		keyName = REFRESH_KEY,
+		name = "Refresh",
+		description = "Click to put your real name and icon back and reapply the settings everywhere. Every click refreshes; whether the box is ticked does not matter.",
+		position = 2
+	)
+	default boolean refresh()
+	{
+		return false;
 	}
 }

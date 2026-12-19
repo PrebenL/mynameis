@@ -3,13 +3,10 @@ package com.mynameis;
 import com.google.inject.Provides;
 import java.util.Collections;
 import java.util.EnumSet;
-import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.UnaryOperator;
 import javax.inject.Inject;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
@@ -18,9 +15,9 @@ import net.runelite.api.MessageNode;
 import net.runelite.api.Player;
 import net.runelite.api.ScriptID;
 import net.runelite.api.events.BeforeRender;
-import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.ScriptCallbackEvent;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.events.WidgetLoaded;
 import net.runelite.api.gameval.InterfaceID;
@@ -33,6 +30,10 @@ import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.util.Text;
 
+/**
+ * Changes only what is drawn: chat messages themselves are never modified, because the game's
+ * chatbox script and other plugins recognise your own messages by their sender name.
+ */
 @Slf4j
 @PluginDescriptor(
 	name = "My Name Is",
@@ -42,9 +43,9 @@ import net.runelite.client.util.Text;
 public class MyNameIsPlugin extends Plugin
 {
 	/**
-	 * Channel chat types whose rank icon the game finds by looking up the sender's name
+	 * Channel chat types, where the icon in front of a name is the member's rank
 	 */
-	private static final Set<ChatMessageType> NAME_LOOKUP_TYPES = EnumSet.of(
+	private static final Set<ChatMessageType> RANK_ICON_TYPES = EnumSet.of(
 		ChatMessageType.CLAN_CHAT,
 		ChatMessageType.CLAN_GUEST_CHAT,
 		ChatMessageType.CLAN_GIM_CHAT,
@@ -71,24 +72,18 @@ public class MyNameIsPlugin extends Plugin
 	private NameReplacer replacer;
 
 	/**
-	 * Chat messages this plugin rewrote, with their original text so they can be restored
-	 */
-	private final Map<MessageNode, ChangedMessage> changedMessages = new WeakHashMap<>();
-
-	/**
-	 * Widgets known to show the name. The game may rewrite their text at any time, so these
-	 * are re-checked every frame; a full widget scan only happens once per game tick.
+	 * Widgets outside the chatbox known to show the name. The game may rewrite their text at any
+	 * time, so these are re-checked every frame; a full widget scan only happens once per game tick.
 	 */
 	private final Set<Widget> nameWidgets = Collections.newSetFromMap(new WeakHashMap<>());
 
-	@RequiredArgsConstructor
-	private static class ChangedMessage
-	{
-		private final String originalName;
-		private final String originalValue;
-		private final String newName;
-		private final String newValue;
-	}
+	/**
+	 * The chatbox input line as the game drew it and as this plugin changed it, so the
+	 * change can be undone. The game only redraws the line when you type.
+	 */
+	private Widget chatInput;
+	private String chatInputOriginalText;
+	private String chatInputNewText;
 
 	@Provides
 	MyNameIsConfig provideConfig(ConfigManager configManager)
@@ -115,10 +110,24 @@ public class MyNameIsPlugin extends Plugin
 	@Subscribe
 	public void onConfigChanged(ConfigChanged event)
 	{
-		if (MyNameIsConfig.GROUP.equals(event.getGroup()))
+		if (!MyNameIsConfig.GROUP.equals(event.getGroup()))
 		{
-			clientThread.invoke(this::reload);
+			return;
 		}
+
+		if (MyNameIsConfig.REFRESH_KEY.equals(event.getKey()))
+		{
+			clientThread.invoke(() ->
+			{
+				// Also look up the name again, in case it was read before the player fully loaded
+				revertAll();
+				realName = null;
+				reload();
+			});
+			return;
+		}
+
+		clientThread.invoke(this::reload);
 	}
 
 	@Subscribe
@@ -148,16 +157,6 @@ public class MyNameIsPlugin extends Plugin
 		scanWidgets();
 	}
 
-	// Run after other plugins, so ones that check whether a message is from you still see your real name
-	@Subscribe(priority = -10)
-	public void onChatMessage(ChatMessage event)
-	{
-		if (replacer != null)
-		{
-			applyToMessage(event.getMessageNode());
-		}
-	}
-
 	@Subscribe
 	public void onWidgetLoaded(WidgetLoaded event)
 	{
@@ -176,16 +175,20 @@ public class MyNameIsPlugin extends Plugin
 		{
 			updateChatInput();
 		}
-		else if (id == ScriptID.BUILD_CHATBOX)
-		{
-			scanChatbox();
-		}
 	}
 
 	@Subscribe
 	public void onBeforeRender(BeforeRender event)
 	{
-		if (replacer == null || !replacer.isRenaming() || nameWidgets.isEmpty())
+		if (replacer == null)
+		{
+			return;
+		}
+
+		// One widget, and a no-op while it still shows our change
+		updateChatInput();
+
+		if (!replacer.isRenaming() || nameWidgets.isEmpty())
 		{
 			return;
 		}
@@ -222,10 +225,7 @@ public class MyNameIsPlugin extends Plugin
 		replacer = newReplacer;
 		log.debug("Showing {} as {} with icon {}", realName, replacer.getDisplayName(), config.accountIcon());
 
-		for (MessageNode node : client.getMessages())
-		{
-			applyToMessage(node);
-		}
+		// Redraw the chat lines already there, through onScriptCallbackEvent
 		client.refreshChat();
 		scanWidgets();
 		updateChatInput();
@@ -236,33 +236,27 @@ public class MyNameIsPlugin extends Plugin
 	 */
 	private void revertAll()
 	{
-		if (!changedMessages.isEmpty())
+		if (replacer == null)
 		{
-			for (Map.Entry<MessageNode, ChangedMessage> entry : changedMessages.entrySet())
-			{
-				MessageNode node = entry.getKey();
-				ChangedMessage changed = entry.getValue();
-				// Leave a field alone if something else has changed it since
-				if (Objects.equals(node.getName(), changed.newName))
-				{
-					node.setName(changed.originalName);
-				}
-				if (Objects.equals(node.getValue(), changed.newValue))
-				{
-					node.setValue(changed.originalValue);
-				}
-			}
-			changedMessages.clear();
-			client.refreshChat();
+			return;
 		}
 
-		if (replacer != null && replacer.isRenaming())
+		// Before the widget walk below, which would otherwise change the name in it first
+		revertChatInput();
+
+		if (replacer.isRenaming())
 		{
 			walkWidgets(client.getWidgetRoots(), replacer::revertNames, false);
 		}
 
 		nameWidgets.clear();
 		replacer = null;
+
+		// The messages were never changed, so redrawing the chatbox shows them as they really are
+		if (client.getGameState() == GameState.LOGGED_IN)
+		{
+			client.refreshChat();
+		}
 	}
 
 	private String getLocalName()
@@ -271,31 +265,38 @@ public class MyNameIsPlugin extends Plugin
 		return player == null ? null : player.getName();
 	}
 
-	private void applyToMessage(MessageNode node)
+	/**
+	 * The chatbox script calls this once for every chat line it draws, with the sender name and
+	 * message it is about to lay out on the script stack. Changing them there changes only what is
+	 * drawn, and the game positions the message after the new name itself. Runs after RuneLite's
+	 * own handler (priority 0), which wraps the name in a colour tag.
+	 */
+	@Subscribe(priority = -1)
+	public void onScriptCallbackEvent(ScriptCallbackEvent event)
 	{
-		if (node == null || changedMessages.containsKey(node))
+		if (replacer == null || !"chatMessageBuilding".equals(event.getEventName()))
 		{
 			return;
 		}
 
-		String name = node.getName();
-		String value = node.getValue();
-		// The game looks up the rank icon of channel messages by sender name, so renaming the
-		// sender would show you as a guest. Those names are replaced on the drawn chat line instead.
-		boolean keepSender = NAME_LOOKUP_TYPES.contains(node.getType());
-		String newName = !keepSender && name != null && !name.isEmpty() && replacer.isOwnName(name)
-			? replacer.formatOwnName(name)
-			: name;
-		String newValue = replacer.replaceNames(value);
+		int[] intStack = client.getIntStack();
+		Object[] objectStack = client.getObjectStack();
+		int intSize = client.getIntStackSize();
+		int objectSize = client.getObjectStackSize();
 
-		if (Objects.equals(name, newName) && Objects.equals(value, newValue))
+		MessageNode node = client.getMessages().get(intStack[intSize - 1]);
+		String name = (String) objectStack[objectSize - 3];
+		String message = (String) objectStack[objectSize - 2];
+
+		if (name != null && !name.isEmpty())
 		{
-			return;
+			// The game shows a channel member's rank icon in front of their name; keep that one
+			boolean swapIcon = node == null || !RANK_ICON_TYPES.contains(node.getType());
+			String newName = swapIcon && replacer.isOwnName(name) ? replacer.formatOwnName(name) : name;
+			objectStack[objectSize - 3] = replacer.replaceNames(newName);
 		}
 
-		node.setName(newName);
-		node.setValue(newValue);
-		changedMessages.put(node, new ChangedMessage(name, value, newName, newValue));
+		objectStack[objectSize - 2] = replacer.replaceNames(message);
 	}
 
 	/**
@@ -314,11 +315,39 @@ public class MyNameIsPlugin extends Plugin
 			return;
 		}
 
-		replaceWidgetText(input, text ->
+		String text = input.getText();
+		if (text == null || text.isEmpty() || text.equals(chatInputNewText))
 		{
-			String withIcon = replacer.isOwnName(chatInputName(text)) ? replacer.formatOwnName(text) : text;
-			return replacer.replaceNames(withIcon);
-		});
+			// Nothing there, or still showing our change
+			return;
+		}
+
+		String withIcon = replacer.isOwnName(chatInputName(text)) ? replacer.formatOwnName(text) : text;
+		String newText = replacer.replaceNames(withIcon);
+		if (text.equals(newText))
+		{
+			return;
+		}
+
+		input.setText(newText);
+		chatInput = input;
+		chatInputOriginalText = text;
+		chatInputNewText = newText;
+	}
+
+	/**
+	 * Puts back the chatbox input line exactly as the game last drew it, icon included,
+	 * unless the game has redrawn it since.
+	 */
+	private void revertChatInput()
+	{
+		if (chatInput != null && chatInputNewText.equals(chatInput.getText()))
+		{
+			chatInput.setText(chatInputOriginalText);
+		}
+		chatInput = null;
+		chatInputOriginalText = null;
+		chatInputNewText = null;
 	}
 
 	/**
@@ -335,7 +364,7 @@ public class MyNameIsPlugin extends Plugin
 	}
 
 	/**
-	 * Replaces the name in every visible widget and remembers which widgets show it.
+	 * Replaces the name in every visible widget outside the chat lines and remembers which widgets show it.
 	 */
 	private void scanWidgets()
 	{
@@ -348,24 +377,6 @@ public class MyNameIsPlugin extends Plugin
 		walkWidgets(client.getWidgetRoots(), replacer::replaceNames, true);
 	}
 
-	/**
-	 * The chat lines are rebuilt whenever a message arrives; rename them straight away
-	 * rather than waiting for the next full scan.
-	 */
-	private void scanChatbox()
-	{
-		if (replacer == null || !replacer.isRenaming())
-		{
-			return;
-		}
-
-		Widget chatLines = client.getWidget(InterfaceID.Chatbox.SCROLLAREA);
-		if (chatLines != null)
-		{
-			walkWidgets(new Widget[]{chatLines}, replacer::replaceNames, true);
-		}
-	}
-
 	private void walkWidgets(Widget[] widgets, UnaryOperator<String> transform, boolean track)
 	{
 		if (widgets == null)
@@ -375,7 +386,8 @@ public class MyNameIsPlugin extends Plugin
 
 		for (Widget widget : widgets)
 		{
-			if (widget == null || widget.isSelfHidden())
+			// The chat lines are changed as they are drawn, in onScriptCallbackEvent
+			if (widget == null || widget.isSelfHidden() || widget.getId() == InterfaceID.Chatbox.SCROLLAREA)
 			{
 				continue;
 			}
